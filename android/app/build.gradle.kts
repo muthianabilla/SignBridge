@@ -46,6 +46,8 @@ dependencies {
 
     implementation("net.java.dev.jna:jna:5.18.1@aar")
     implementation("com.alphacephei:vosk-android:0.3.75@aar")
+    implementation("com.google.mediapipe:tasks-vision:latest.release")
+    implementation("com.google.ai.edge.litert:litert:latest.release")
 
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.10.0")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.10.0")
