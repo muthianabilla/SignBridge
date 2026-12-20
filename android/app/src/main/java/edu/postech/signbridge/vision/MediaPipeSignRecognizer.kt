@@ -9,6 +9,7 @@ import androidx.camera.core.ImageProxy
 import com.google.mediapipe.framework.image.BitmapImageBuilder
 import com.google.mediapipe.tasks.components.containers.NormalizedLandmark
 import com.google.mediapipe.tasks.core.BaseOptions
+import com.google.mediapipe.tasks.core.Delegate
 import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.facelandmarker.FaceLandmarker
 import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarker
@@ -40,13 +41,23 @@ class MediaPipeSignRecognizer(context: Context) : SignRecognizer {
         private const val PERF_TAG = "SignBridgePerf"
 
         /** Classify every Nth analysed frame. */
-        private const val STRIDE = 3
+        private const val STRIDE = 2
 
         /** Run pose + face every Nth frame; reuse the last result in between. */
         private const val BODY_EVERY = 5
 
-        /** Flip if on-device accuracy is far below the notebook's 80.6%. */
+        /**
+         * Which MediaPipe handedness label goes in the model's "left hand" slot. Both
+         * assignments are classified anyway (see classify), so this only sets the default.
+         */
         private const val SWAP_HANDS = false
+
+        /**
+         * Weight of the newest prediction in the running average. Lower is steadier but
+         * slower to switch words. A single noisy window can no longer break the
+         * ViewModel's 450 ms hold, which is what stopped words from being spoken.
+         */
+        private const val SMOOTHING_ALPHA = 0.5f
 
         /** Sliding window length. Training clips: median 25 frames, about 1 s. */
         private const val WINDOW_MS = 1_200L
@@ -96,19 +107,35 @@ class MediaPipeSignRecognizer(context: Context) : SignRecognizer {
     private var perfFaceFound = 0
     private var loggedFrameInfo = false
     private var lastWord: String? = null
+    private var smoothedProbs: FloatArray? = null
+    private var perfSwappedPicks = 0
     private var lastConfidence = 0f
 
     init {
         fun base(asset: String) = BaseOptions.builder().setModelAssetPath(asset).build()
 
-        handLandmarker = HandLandmarker.createFromOptions(
+        fun createHandLandmarker(delegate: Delegate) = HandLandmarker.createFromOptions(
             context,
             HandLandmarker.HandLandmarkerOptions.builder()
-                .setBaseOptions(base("hand_landmarker.task"))
+                .setBaseOptions(
+                    BaseOptions.builder()
+                        .setModelAssetPath("hand_landmarker.task")
+                        .setDelegate(delegate)
+                        .build(),
+                )
                 .setRunningMode(RunningMode.VIDEO)
                 .setNumHands(2)
                 .build(),
         )
+
+        // The hand model runs every frame, so it decides the frame rate. GPU first,
+        // CPU if this phone's GPU delegate fails to start.
+        handLandmarker = try {
+            createHandLandmarker(Delegate.GPU).also { Log.i(TAG, "hand landmarker on GPU") }
+        } catch (error: Throwable) {
+            Log.w(TAG, "GPU delegate failed, hand landmarker on CPU", error)
+            createHandLandmarker(Delegate.CPU)
+        }
         poseLandmarker = PoseLandmarker.createFromOptions(
             context,
             PoseLandmarker.PoseLandmarkerOptions.builder()
@@ -142,6 +169,7 @@ class MediaPipeSignRecognizer(context: Context) : SignRecognizer {
         try {
             if (!recognitionEnabled) {
                 window.clear()   // cleared here, on the analysis thread, not in the setter
+                smoothedProbs = null
                 return
             }
 
@@ -211,6 +239,7 @@ class MediaPipeSignRecognizer(context: Context) : SignRecognizer {
             if (handFrames < MIN_HAND_FRAMES) {
                 lastWord = null
                 lastConfidence = 0f
+                smoothedProbs = null
             } else if (frameCounter % STRIDE == 0L) {
                 classify()
             }
@@ -233,13 +262,35 @@ class MediaPipeSignRecognizer(context: Context) : SignRecognizer {
 
     private fun classify() {
         val t0 = SystemClock.elapsedRealtime()
-        val input = SignPreprocessor.buildInput(window.map { it.second })
-        inputBuffer.rewind()
-        inputBuffer.asFloatBuffer().put(input)
-        inputBuffer.rewind()
-        interpreter.run(inputBuffer, output)
 
-        val probs = output[0]
+        // Training clips are cut around the sign. Drop the hand-less frames at both ends
+        // of the window so the 32 resampled frames cover the sign, not the pause.
+        val all = window.map { it.second }
+        val first = all.indexOfFirst { it.leftHand[0].valid || it.rightHand[0].valid }
+        val last = all.indexOfLast { it.leftHand[0].valid || it.rightHand[0].valid }
+        val frames = all.subList(first, last + 1)
+
+        // Classify with both left/right assignments and keep the more confident one.
+        // This removes the guess about which handedness convention the dataset used.
+        val asIs = runModel(frames)
+        val swapped = runModel(frames.map { it.copy(leftHand = it.rightHand, rightHand = it.leftHand) })
+        val pick = if (swapped.max() > asIs.max()) {
+            perfSwappedPicks++
+            swapped
+        } else {
+            asIs
+        }
+
+        val smoothed = smoothedProbs
+        if (smoothed == null) {
+            smoothedProbs = pick
+        } else {
+            for (i in smoothed.indices) {
+                smoothed[i] = (1f - SMOOTHING_ALPHA) * smoothed[i] + SMOOTHING_ALPHA * pick[i]
+            }
+        }
+
+        val probs = smoothedProbs!!
         var best = 0
         for (i in probs.indices) if (probs[i] > probs[best]) best = i
         lastWord = words[best]
@@ -247,6 +298,15 @@ class MediaPipeSignRecognizer(context: Context) : SignRecognizer {
 
         perfModelMs += SystemClock.elapsedRealtime() - t0
         perfModelRuns++
+    }
+
+    private fun runModel(frames: List<SignPreprocessor.Frame>): FloatArray {
+        val input = SignPreprocessor.buildInput(frames)
+        inputBuffer.rewind()
+        inputBuffer.asFloatBuffer().put(input)
+        inputBuffer.rewind()
+        interpreter.run(inputBuffer, output)
+        return output[0].copyOf()
     }
 
     /** CameraX gives sensor orientation; MediaPipe and the training data expect upright. */
@@ -265,7 +325,7 @@ class MediaPipeSignRecognizer(context: Context) : SignRecognizer {
         Log.i(
             PERF_TAG,
             ("fps=%.1f mediapipe=%.1fms/frame model=%.1fms/run top=%s %.2f " +
-                "hands=%d/%d pose=%d/%d face=%d/%d").format(
+                "hands=%d/%d pose=%d/%d face=%d/%d swapped=%d/%d").format(
                 perfFrames / secs,
                 perfMediapipeMs.toFloat() / perfFrames,
                 if (perfModelRuns > 0) perfModelMs.toFloat() / perfModelRuns else 0f,
@@ -273,10 +333,12 @@ class MediaPipeSignRecognizer(context: Context) : SignRecognizer {
                 perfHandFrames, perfFrames,
                 perfPoseFound, perfBodyRuns,
                 perfFaceFound, perfBodyRuns,
+                perfSwappedPicks, perfModelRuns,
             ),
         )
         perfFrames = 0; perfMediapipeMs = 0; perfModelMs = 0; perfModelRuns = 0
         perfHandFrames = 0; perfBodyRuns = 0; perfPoseFound = 0; perfFaceFound = 0
+        perfSwappedPicks = 0
         perfStartMs = SystemClock.elapsedRealtime()
     }
 
