@@ -318,7 +318,10 @@ class MediaPipeSignRecognizer(context: Context) : SignRecognizer {
         val rotation = imageProxy.imageInfo.rotationDegrees
         if (rotation == 0) return raw
         val m = Matrix().apply { postRotate(rotation.toFloat()) }
-        return Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true)
+        val upright = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true)
+        // Two full-size bitmaps per frame add up fast; free the unrotated one now.
+        if (upright !== raw) raw.recycle()
+        return upright
     }
 
     private fun logPerf() {
