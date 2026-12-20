@@ -90,6 +90,11 @@ class MediaPipeSignRecognizer(context: Context) : SignRecognizer {
     private var perfMediapipeMs = 0L
     private var perfModelMs = 0L
     private var perfModelRuns = 0
+    private var perfHandFrames = 0      // frames where MediaPipe found at least one hand
+    private var perfBodyRuns = 0
+    private var perfPoseFound = 0
+    private var perfFaceFound = 0
+    private var loggedFrameInfo = false
     private var lastWord: String? = null
     private var lastConfidence = 0f
 
@@ -142,6 +147,15 @@ class MediaPipeSignRecognizer(context: Context) : SignRecognizer {
 
             val t0 = SystemClock.elapsedRealtime()
             val bitmap = uprightBitmap(imageProxy)
+            if (!loggedFrameInfo) {
+                loggedFrameInfo = true
+                Log.i(
+                    TAG,
+                    "first frame: raw ${imageProxy.width}x${imageProxy.height} " +
+                        "rotation=${imageProxy.imageInfo.rotationDegrees} " +
+                        "upright ${bitmap.width}x${bitmap.height}",
+                )
+            }
             val image = BitmapImageBuilder(bitmap).build()
 
             // VIDEO mode needs strictly increasing timestamps.
@@ -160,6 +174,10 @@ class MediaPipeSignRecognizer(context: Context) : SignRecognizer {
                 forehead = face?.getOrNull(SignPreprocessor.FACE_FOREHEAD).toPoint()
                 nose = face?.getOrNull(SignPreprocessor.FACE_NOSE).toPoint()
                 chin = face?.getOrNull(SignPreprocessor.FACE_CHIN).toPoint()
+
+                perfBodyRuns++
+                if (pose != null) perfPoseFound++
+                if (face != null) perfFaceFound++
             }
             perfMediapipeMs += SystemClock.elapsedRealtime() - t0
 
@@ -167,6 +185,7 @@ class MediaPipeSignRecognizer(context: Context) : SignRecognizer {
             var left = List(SignPreprocessor.N_HAND) { SignPreprocessor.MISSING }
             var right = List(SignPreprocessor.N_HAND) { SignPreprocessor.MISSING }
             val overlay = mutableListOf<List<HandLandmarkPoint>>()
+            if (hands.landmarks().isNotEmpty()) perfHandFrames++
             hands.landmarks().forEachIndexed { i, lm ->
                 val pts = lm.map { Point(it.x(), it.y()) }
                 overlay += lm.map { HandLandmarkPoint(it.x(), it.y()) }
@@ -245,14 +264,19 @@ class MediaPipeSignRecognizer(context: Context) : SignRecognizer {
         val secs = (SystemClock.elapsedRealtime() - perfStartMs) / 1000f
         Log.i(
             PERF_TAG,
-            "fps=%.1f mediapipe=%.1fms/frame model=%.1fms/run top=%s %.2f".format(
+            ("fps=%.1f mediapipe=%.1fms/frame model=%.1fms/run top=%s %.2f " +
+                "hands=%d/%d pose=%d/%d face=%d/%d").format(
                 perfFrames / secs,
                 perfMediapipeMs.toFloat() / perfFrames,
                 if (perfModelRuns > 0) perfModelMs.toFloat() / perfModelRuns else 0f,
                 lastWord, lastConfidence,
+                perfHandFrames, perfFrames,
+                perfPoseFound, perfBodyRuns,
+                perfFaceFound, perfBodyRuns,
             ),
         )
         perfFrames = 0; perfMediapipeMs = 0; perfModelMs = 0; perfModelRuns = 0
+        perfHandFrames = 0; perfBodyRuns = 0; perfPoseFound = 0; perfFaceFound = 0
         perfStartMs = SystemClock.elapsedRealtime()
     }
 
