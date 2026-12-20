@@ -57,13 +57,13 @@ class MediaPipeSignRecognizer(context: Context) : SignRecognizer {
          * slower to switch words. A single noisy window can no longer break the
          * ViewModel's 450 ms hold, which is what stopped words from being spoken.
          */
-        private const val SMOOTHING_ALPHA = 0.5f
+        private const val SMOOTHING_ALPHA = 0.6f
 
         /** Sliding window length. Training clips: median 25 frames, about 1 s. */
         private const val WINDOW_MS = 1_200L
 
         /** Do not classify until this many frames in the window contain a hand. */
-        private const val MIN_HAND_FRAMES = 6
+        private const val MIN_HAND_FRAMES = 5
     }
 
     private val handLandmarker: HandLandmarker
@@ -153,7 +153,10 @@ class MediaPipeSignRecognizer(context: Context) : SignRecognizer {
                 .build(),
         )
 
-        interpreter = Interpreter(loadAsset(context, "signbridge_v2.tflite"))
+        interpreter = Interpreter(
+            loadAsset(context, "signbridge_v2.tflite"),
+            Interpreter.Options().setNumThreads(4),
+        )
 
         val config = context.assets.open("preprocess_config_v2.json")
             .bufferedReader().use { JSONObject(it.readText()) }
