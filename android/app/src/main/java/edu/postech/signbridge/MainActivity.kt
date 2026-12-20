@@ -8,15 +8,14 @@ import androidx.activity.viewModels
 import edu.postech.signbridge.turn.SignBridgeViewModel
 import edu.postech.signbridge.ui.UnifiedBridgeScreen
 import edu.postech.signbridge.ui.theme.SignBridgeTheme
-import edu.postech.signbridge.vision.FakeSignRecognizer
+import edu.postech.signbridge.vision.MediaPipeSignRecognizer
 
 class MainActivity : ComponentActivity() {
 
-    // Replace FakeSignRecognizer() with your teammate's MediaPipe SignRecognizer when ready.
     private val viewModel: SignBridgeViewModel by viewModels {
         SignBridgeViewModel.provideFactory(
             applicationContext = applicationContext,
-            signRecognizer = FakeSignRecognizer(),
+            signRecognizer = MediaPipeSignRecognizer(applicationContext),
         )
     }
 
