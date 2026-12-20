@@ -3,7 +3,7 @@ kaggle.json
 .kaggle/
 
 # Data (too large for git; lives on Kaggle)
-data/
+/data/
 *.parquet
 *.zip
 

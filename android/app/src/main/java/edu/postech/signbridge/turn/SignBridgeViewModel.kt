@@ -39,10 +39,14 @@ class SignBridgeViewModel(
 
     companion object {
         private const val MINIMUM_SIGN_CONFIDENCE = 0.65f
-        private const val SIGN_HOLD_CONFIRMATION_MILLISECONDS = 450L
+        private const val SIGN_HOLD_CONFIRMATION_MILLISECONDS = 300L
         private const val SIGN_HOLD_TICK_MILLISECONDS = 45L
         private const val SAME_WORD_REPEAT_COOLDOWN_MILLISECONDS = 2_500L
-        private const val SIGN_SENTENCE_PAUSE_DELAY_MILLISECONDS = 1_500L
+        private const val SIGN_SENTENCE_PAUSE_DELAY_MILLISECONDS = 1_200L
+
+        /** Hands out of view this long ends the sentence early, without the full pause. */
+        private const val HANDS_DOWN_FLUSH_MILLISECONDS = 250L
+        private const val FLUSH_POLL_MILLISECONDS = 50L
 
         private const val POST_START_CUE_SPEECH_GAP_MILLISECONDS = 50L
         private const val POST_SPEECH_END_CUE_GAP_MILLISECONDS = 50L
@@ -344,17 +348,40 @@ class SignBridgeViewModel(
             if (mutableScreenState.value.turnPhase == TurnPhase.IDLE_LISTENING) {
                 lastStackedCameraWordIdentifier = matchedWord.identifier
                 lastStackedCameraTimestampMilliseconds = System.currentTimeMillis()
-                enqueueSignWordAndScheduleSpeech(matchedWord)
+                enqueueSignWordAndScheduleSpeech(matchedWord, endOnHandsDown = true)
                 mutableScreenState.update { current -> current.copy(signHoldProgress = 0f) }
             }
         }
     }
 
-    private fun enqueueSignWordAndScheduleSpeech(vocabularyWord: VocabularyWord) {
+    /**
+     * @param endOnHandsDown true for words from the camera: lowering the hands ends the
+     * sentence early. Practice taps keep the full pause so several taps can stack.
+     */
+    private fun enqueueSignWordAndScheduleSpeech(
+        vocabularyWord: VocabularyWord,
+        endOnHandsDown: Boolean = false,
+    ) {
         pendingSignSentenceWords.add(vocabularyWord)
         pendingSignFlushJob?.cancel()
         pendingSignFlushJob = viewModelScope.launch {
-            delay(SIGN_SENTENCE_PAUSE_DELAY_MILLISECONDS)
+            // Speak as soon as the child lowers their hands, or after the full pause if
+            // they keep signing. Lowering the hands is the natural end of a sentence.
+            val startedAt = System.currentTimeMillis()
+            var handsGoneSince: Long? = null
+            while (true) {
+                delay(FLUSH_POLL_MILLISECONDS)
+                val now = System.currentTimeMillis()
+                if (now - startedAt >= SIGN_SENTENCE_PAUSE_DELAY_MILLISECONDS) break
+                if (!endOnHandsDown ||
+                    mutableScreenState.value.liveDetectionResult.hasDetectedHands
+                ) {
+                    handsGoneSince = null
+                } else {
+                    val since = handsGoneSince ?: now.also { handsGoneSince = it }
+                    if (now - since >= HANDS_DOWN_FLUSH_MILLISECONDS) break
+                }
+            }
             if (mutableScreenState.value.turnPhase == TurnPhase.IDLE_LISTENING &&
                 pendingSignSentenceWords.isNotEmpty()
             ) {
